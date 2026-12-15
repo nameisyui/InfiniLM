@@ -3,8 +3,11 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
+import math
+import os
 import queue
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
@@ -204,6 +207,16 @@ class Scheduler:
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
+        # Opt in to a bounded wait for requests arriving in the same prefill burst.
+        # The default keeps the scheduler's immediate-dispatch behavior.
+        prefill_batch_wait_ms = float(
+            os.environ.get("I7_ROUTE_B_PREFILL_BATCH_WAIT_MS", "0")
+        )
+        if not math.isfinite(prefill_batch_wait_ms) or prefill_batch_wait_ms < 0:
+            raise ValueError(
+                "I7_ROUTE_B_PREFILL_BATCH_WAIT_MS must be finite and nonnegative"
+            )
+        self.prefill_batch_wait_s = prefill_batch_wait_ms / 1000.0
 
         self.finished_receiving_kv_req_ids: set[str] = set()
         self.failed_receiving_kv_req_ids: set[str] = set()
@@ -501,16 +514,34 @@ class Scheduler:
         waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
         if retry_whole:
             waiting_to_inspect += 1
+        allow_prefill_wait = (
+            self.prefill_batch_wait_s > 0
+            and waiting_to_inspect > 0
+            and not retry_whole
+            and not skip_waiting
+            and num_decode_requests == 0
+            and self.running_queue.sync_q.empty()
+        )
+        prefill_batch_deadline = None
         while (
-            waiting_to_inspect > 0
-            and len(scheduled_requests) < self.max_batch_size
+            len(scheduled_requests) < self.max_batch_size
             and current_num_batched_tokens < self.max_num_batched_tokens
         ):
-            waiting_to_inspect -= 1
+            if waiting_to_inspect:
+                waiting_to_inspect -= 1
+                wait_timeout = None
+            elif allow_prefill_wait and prefill_batch_deadline is not None:
+                wait_timeout = prefill_batch_deadline - time.monotonic()
+                if wait_timeout <= 0:
+                    break
+            else:
+                break
             try:
                 if self._whole_prefill_retry is not None:
                     req = self._whole_prefill_retry
                     self._whole_prefill_retry = None
+                elif wait_timeout is not None:
+                    req = self.waiting_queue.sync_q.get(timeout=wait_timeout)
                 else:
                     req = self.waiting_queue.sync_q.get_nowait()
                 self._dequeued_request = req
@@ -777,6 +808,8 @@ class Scheduler:
 
             current_prefill_extra_blocks += self._get_prefill_extra_blocks(req)
             scheduled_requests.append(req)
+            if allow_prefill_wait and prefill_batch_deadline is None:
+                prefill_batch_deadline = time.monotonic() + self.prefill_batch_wait_s
 
             if req.chunked_prefill_pending:
                 num_tokens_this_step = req.num_scheduled_tokens
