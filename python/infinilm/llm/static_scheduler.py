@@ -6,9 +6,8 @@ import logging
 import queue
 from typing import List, Optional
 
-import janus
-
 from infinilm.llm.prefix_cache import BlockHash
+from infinilm.llm.priority_waiting_queue import PriorityWaitingQueue
 from infinilm.llm.request import (
     FinishReason,
     InferenceRequest,
@@ -91,7 +90,7 @@ class StaticScheduler:
             or cache_capacity < 1
         ):
             raise ValueError("static cache capacity must be a positive integer")
-        self.waiting_queue = janus.Queue()
+        self.waiting_queue = PriorityWaitingQueue()
         self._queued_request_ids: set[int] = set()
         self._leases_by_row: dict[int, _RowLease] = {}
         self._dequeued_request: InferenceRequest | None = None
