@@ -28,6 +28,7 @@ from infinilm.llm.request import (
     RequestOutput,
     TokenOutput,
 )
+from infinilm.llm.request_priority import request_priority_from_data
 from infinilm.llm.sampling_params import SamplingParams
 from infinilm.llm.scheduler import Scheduler
 from infinilm.llm.static_scheduler import StaticScheduler
@@ -1216,6 +1217,7 @@ class AsyncLLMEngine:
             eos_token_ids=self.engine.eos_token_ids,
             request_data=request_data,
         )
+        request.priority = request_priority_from_data(request_data)
 
         if request_data and "kv_transfer_params" in request_data:
             kv_params = request_data["kv_transfer_params"]
