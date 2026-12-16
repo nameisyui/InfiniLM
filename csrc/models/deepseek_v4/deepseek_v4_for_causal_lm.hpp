@@ -21,12 +21,14 @@ public:
                      backends::AttentionBackend backend, const engine::distributed::RankInfo &rank) override;
 
 private:
+    enum class OutputMode { Logits, Greedy, GreedyAllHidden };
+
     static cache::DeepseekV4CacheBatch &cache_state(global_state::ForwardContext &context);
     std::vector<size_t> validate_static_input(const Input &input, const global_state::ForwardContext &context,
                                               const cache::DeepseekV4CacheBatch &cache) const;
     Output forward_speculative(const Input &input, global_state::ForwardContext &context) const;
     Output forward_impl(const Input &input, global_state::ForwardContext &context, DecodeStaging *staging,
-                        bool return_all_hidden_states) const;
+                        OutputMode mode) const;
     Output forward_prepared(const Input &input, runtime::Runtime &runtime,
                             const std::vector<size_t> &starts, const std::vector<cache::DeepseekV4Cache *> &states,
                             const runtime::Tensor &query_positions, bool return_all_hidden_states, DecodeGraphPlan *plan = nullptr) const;

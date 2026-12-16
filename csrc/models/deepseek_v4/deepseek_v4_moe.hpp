@@ -17,6 +17,8 @@ public:
         return result;
     }
     runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x) const;
+    const nn::BaseLinear &gate_up() const { return *w13_; }
+    const nn::BaseLinear &down() const { return *w2_; }
 
 private:
     double limit_;
@@ -28,7 +30,7 @@ public:
                             const layers::moe::ExpertPlacement &placement, int tp_rank, int tp_size);
     runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x,
                             const runtime::Tensor &weights, const runtime::Tensor &ids,
-                            const runtime::Tensor &expert_map, const runtime::Tensor &residual) const;
+                            const runtime::Tensor &expert_map, const DeepseekV4Expert *shared) const;
 
 private:
     double limit_;

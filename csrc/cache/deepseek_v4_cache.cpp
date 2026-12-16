@@ -6,100 +6,77 @@
 
 namespace infinilm::cache {
 void DeepseekV4Cache::prepare_save(runtime::Runtime &runtime) {
-    if (saved_.empty()) {
-        const auto add = [&](runtime::Tensor tensor) {
-            if (tensor) {
-                saved_.emplace_back(tensor, runtime::Tensor::empty(runtime, tensor->shape(), tensor->dtype()));
-            }
-        };
-        add(pool_state_);
-        for (const auto &layer : layers) {
-            add(layer.raw_kv);
-        }
-    }
     saved_position_ = next_position;
-    for (auto &layer : layers) {
-        for (auto *state : {&layer.compressor, &layer.index_compressor}) {
-            state->checkpoint_inputs.clear();
-            state->checkpointed = true;
-        }
-    }
-    if (mtp.raw_kv) {
-        if (!saved_mtp_) {
-            saved_mtp_ = runtime::Tensor::empty(runtime, mtp.raw_kv->shape(), mtp.raw_kv->dtype());
-        }
-    }
     saved_mtp_position_ = mtp_next_position;
+    if (!pool_state_ || !pool_snapshots_.empty()) {
+        return;
+    }
+    // Pool layout and backing storage are fixed for the lifetime of this row.
+    auto saved = runtime::Tensor::empty(runtime, pool_state_->shape(), pool_state_->dtype());
+    pool_snapshots_.resize(layers.size());
+    size_t offset = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto start = offset;
+        for (auto *pool : {&layers[i].compressor, &layers[i].index_compressor}) {
+            if (!pool->kv) {
+                continue;
+            }
+            const auto elements = pool->kv->numel();
+            pool->saved_kv = saved->narrow({{0, offset, elements}})->view(pool->kv->shape());
+            pool->saved_score = saved->narrow({{0, offset + elements, elements}})->view(pool->score->shape());
+            offset += 2 * elements;
+        }
+        if (offset > start) {
+            pool_snapshots_[i] = {pool_state_->narrow({{0, start, offset - start}}), saved->narrow({{0, start, offset - start}})};
+        }
+    }
 }
 
 void DeepseekV4Cache::save(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states, size_t verify_tokens) {
+    // Both raw rings hold 256 slots. At most 127 history tokens and 128
+    // verification tokens coexist. Causal reads cannot see a rejected suffix
+    // before the next write replaces it, so only the compressor needs a snapshot.
     std::vector<runtime::Tensor> live, saved;
     for (auto *state : states) {
         state->prepare_save(runtime);
-        size_t offset = 0;
         for (size_t i = 0; i < state->layers.size(); ++i) {
             const auto ratio = state->storage->ratios[i];
             if (!ratio) {
                 continue;
             }
             auto &layer = state->layers[i];
-            const auto elements = 2 * layer.compressor.kv->numel()
-                                + (layer.index_compressor.kv ? 2 * layer.index_compressor.kv->numel() : 0);
             // Non-overlapping groups consume future slots only when the group
             // completes. Within one group, rejected slots are overwritten first.
             const bool crossing = state->next_position / ratio != (state->next_position + verify_tokens - 1) / ratio;
             layer.compressor.checkpointed = ratio == 4 || crossing;
+            layer.index_compressor.checkpointed = ratio == 4;
             if (layer.compressor.checkpointed) {
-                live.push_back(state->pool_state_->narrow({{0, offset, elements}}));
-                saved.push_back(state->saved_.front().second->narrow({{0, offset, elements}}));
+                const auto &[source, target] = state->pool_snapshots_[i];
+                live.push_back(source);
+                saved.push_back(target);
             }
-            offset += elements;
         }
-        for (size_t i = state->pool_state_ ? 1 : 0; i < state->saved_.size(); ++i) {
-            const auto &[source, target] = state->saved_[i];
-            live.push_back(source);
-            saved.push_back(target);
-        }
-        live.push_back(state->mtp.raw_kv);
-        saved.push_back(state->saved_mtp_);
     }
-    execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(runtime.device().type()), live, saved);
+    if (!live.empty()) {
+        execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(runtime.device().type()), live, saved);
+    }
 }
 
 void DeepseekV4Cache::restore(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
                               const runtime::Tensor &accepted) {
-    std::vector<runtime::Tensor> raw_saved, raw_live, raw_counts, mtp_saved, mtp_live;
-    std::vector<int64_t> raw_starts, raw_lengths, pool_starts;
+    std::vector<int64_t> pool_starts;
     std::vector<runtime::Tensor> saved_kv, saved_scores, kv, scores, ape, pool_counts, kv_states, score_states;
     for (size_t i = 0; i < states.size(); ++i) {
         auto *state = states[i];
         const auto count = accepted->narrow({{0, i, 1}, {1, 0, 1}})->view({});
-        for (const auto &[live, saved] : state->saved_) {
-            if (live->dtype() == runtime::DataType::kUInt8) {
-                raw_saved.push_back(saved);
-                raw_live.push_back(live);
-                raw_counts.push_back(count);
-                raw_starts.push_back(state->saved_position_);
-                raw_lengths.push_back(state->next_position - state->saved_position_);
-            }
-        }
-        size_t offset = 0;
         for (auto &layer : state->layers) {
             for (auto *pool : {&layer.compressor, &layer.index_compressor}) {
-                const bool restore_pool = pool->checkpointed;
+                if (!pool->checkpointed) {
+                    continue;
+                }
                 pool->checkpointed = false;
-                if (!pool->kv) {
-                    continue;
-                }
-                const auto elements = pool->kv->numel();
-                const auto saved_offset = offset;
-                offset += 2 * elements;
-                if (!restore_pool) {
-                    continue;
-                }
-                const auto &saved = state->saved_.front().second;
-                saved_kv.push_back(saved->narrow({{0, saved_offset, elements}})->view(pool->kv->shape()));
-                saved_scores.push_back(saved->narrow({{0, saved_offset + elements, elements}})->view(pool->score->shape()));
+                saved_kv.push_back(pool->saved_kv);
+                saved_scores.push_back(pool->saved_score);
                 // Verification stays within one decoder chunk.
                 kv.push_back(pool->checkpoint_inputs.front().first);
                 scores.push_back(pool->checkpoint_inputs.front().second);
@@ -111,37 +88,13 @@ void DeepseekV4Cache::restore(runtime::Runtime &runtime, const std::vector<Deeps
                 pool->checkpoint_inputs.clear();
             }
         }
-        mtp_saved.push_back(state->saved_mtp_);
-        mtp_live.push_back(state->mtp.raw_kv);
         state->next_position = state->saved_position_;
         state->mtp_next_position = state->saved_mtp_position_;
     }
-    const auto type = runtime.device().type();
-    execution::submit<infini::ops::MlaCacheRestoreBatchInfinilm>(runtime, infini::ops::MlaCacheRestoreBatchInfinilm::DefaultConfig(type),
-                                                                 raw_saved, raw_counts, raw_starts, raw_lengths, static_cast<int64_t>(states.front()->storage->raw_capacity),
-                                                                 static_cast<int64_t>(DeepseekV4LayerState::raw_page_size), raw_live);
     if (!kv.empty()) {
-        execution::submit<infini::ops::KvCompressCommitInfinilm>(runtime, infini::ops::KvCompressCommitInfinilm::DefaultConfig(type),
+        execution::submit<infini::ops::KvCompressCommitInfinilm>(runtime, infini::ops::KvCompressCommitInfinilm::DefaultConfig(runtime.device().type()),
                                                                  saved_kv, saved_scores, kv, scores, ape, pool_counts, pool_starts, kv_states, score_states);
     }
-    execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(type), mtp_saved, mtp_live);
-}
-
-void DeepseekV4Cache::restore_mtp_prefix(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
-                                         const runtime::Tensor &accepted) {
-    std::vector<runtime::Tensor> saved, live, counts;
-    std::vector<int64_t> starts, lengths;
-    for (size_t i = 0; i < states.size(); ++i) {
-        const auto *state = states[i];
-        saved.push_back(state->saved_mtp_);
-        live.push_back(state->mtp.raw_kv);
-        counts.push_back(accepted->narrow({{0, i, 1}, {1, 0, 1}})->view({}));
-        starts.push_back(state->saved_mtp_position_);
-        lengths.push_back(state->mtp_next_position - state->saved_mtp_position_);
-    }
-    execution::submit<infini::ops::MlaCacheRestoreBatchInfinilm>(runtime, infini::ops::MlaCacheRestoreBatchInfinilm::DefaultConfig(runtime.device().type()),
-                                                                 saved, counts, starts, lengths, static_cast<int64_t>(states.front()->storage->raw_capacity),
-                                                                 static_cast<int64_t>(DeepseekV4LayerState::raw_page_size), live);
 }
 
 DeepseekV4CacheStorage::DeepseekV4CacheStorage(runtime::Runtime &runtime, const config::ModelConfig &config,

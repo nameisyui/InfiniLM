@@ -6,8 +6,8 @@
 namespace infinilm::models::deepseek_v4 {
 class DeepseekV4Compressor : public weights::ModelWeights {
 public:
-    DeepseekV4Compressor(runtime::Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim, bool indexer = false);
-    runtime::Tensor project(runtime::Runtime &runtime, const runtime::Tensor &x) const;
+    DeepseekV4Compressor(runtime::Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim,
+                         const runtime::Tensor &projection, bool indexer = false);
     runtime::Tensor forward(runtime::Runtime &runtime, const std::vector<runtime::Tensor> &projected,
                             const std::vector<size_t> &starts, const std::vector<cache::DeepseekV4CompressState *> &states,
                             const runtime::Tensor &table) const;
@@ -25,6 +25,6 @@ private:
     size_t ratio_, dim_;
     double eps_;
     bool indexer_;
-    runtime::Tensor wkv_gate_, ape_, norm_, norm_fp32_;
+    runtime::Tensor ape_, norm_, norm_fp32_;
 };
 } // namespace infinilm::models::deepseek_v4

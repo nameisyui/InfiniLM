@@ -2,7 +2,6 @@
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
-#include "../../layers/linear/dense.hpp"
 #include <cmath>
 
 namespace infinilm::models::deepseek_v4 {
@@ -20,7 +19,14 @@ inline Tensor cast(Runtime &runtime, const Tensor &x, DataType dtype) {
 }
 
 inline Tensor project(Runtime &runtime, const Tensor &x, const Tensor &weight) {
-    return layers::linear::dense_projection(runtime, x, weight, std::nullopt);
+    constexpr size_t kMateGemmImplementation = 16;
+    auto out = Tensor::empty(runtime, {x->size(0), weight->size(0)}, DataType::kFloat32);
+    auto config = infini::ops::Gemm::DefaultConfig(runtime.device().type());
+    config.set_implementation_index(kMateGemmImplementation);
+    execution::submit<infini::ops::Gemm>(runtime, config, x, weight, std::optional<Tensor>{},
+                                         std::optional<float>{1}, std::optional<float>{0},
+                                         std::optional<int>{0}, std::optional<int>{1}, out);
+    return out;
 }
 
 inline Tensor norm(Runtime &runtime, const Tensor &x, const Tensor &weight, double eps) {
@@ -38,27 +44,39 @@ inline void fill(Runtime &runtime, Tensor out, double value) {
     execution::submit<infini::ops::Fill>(runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()), out, value, out);
 }
 
-inline Tensor project_head(Runtime &runtime, const Tensor &x, const Tensor &weight,
-                           const engine::distributed::RankInfo &rank) {
-    auto local = Tensor::empty(runtime, {x->size(0), weight->size(0)}, DataType::kFloat32);
-    auto config = infini::ops::Gemm::DefaultConfig(runtime.device().type());
-    config.set_implementation_index(16);
-    execution::submit<infini::ops::Gemm>(runtime, config, x, weight, std::optional<Tensor>{},
-                                         std::optional<float>{1}, std::optional<float>{0},
-                                         std::optional<int>{0}, std::optional<int>{1}, local);
+inline Tensor gather_logits(Runtime &runtime, const Tensor &local, const engine::distributed::RankInfo &rank) {
     if (rank.tp_size == 1) {
         return local;
     }
-    auto logits = Tensor::empty(runtime, {local->size(0), local->size(1) * rank.tp_size}, local->dtype());
+    const auto width = local->size(2);
+    auto logits = Tensor::empty(runtime, {local->size(0), local->size(1), width * rank.tp_size}, local->dtype());
     fill(runtime, logits, 0);
-    copy(runtime, local, logits->narrow({{1, local->size(1) * rank.tp_rank, local->size(1)}}));
+    copy(runtime, local, logits->narrow({{2, width * rank.tp_rank, width}}));
     engine::distributed::allreduce_(runtime, logits, logits, infinicclSum, rank.comm);
     return logits;
 }
 
-inline void rope(Runtime &runtime, Tensor x, const Tensor &positions, const Tensor &table) {
+inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine::distributed::RankInfo &rank) {
+    auto tokens = Tensor::empty(runtime, {logits->size(0), logits->size(1)}, DataType::kInt64);
+    const auto rows = tokens->numel(), width = logits->size(2);
+    const auto local = logits->view({rows, width});
+    const auto type = runtime.device().type();
+    execution::submit<infini::ops::Argmax>(runtime, infini::ops::Argmax::DefaultConfig(type),
+                                           local, std::optional<int64_t>{1}, false, tokens->view({rows}));
+    if (rank.tp_size > 1) {
+        using Op = infini::ops::VocabParallelArgmaxInfinilm;
+        auto candidates = Tensor::empty(runtime, {rows, static_cast<size_t>(rank.tp_size), 2}, DataType::kFloat32);
+        execution::submit<Op>(runtime, Op::DefaultConfig(type), local, tokens, static_cast<int64_t>(rank.tp_rank), candidates);
+        engine::distributed::allreduce_(runtime, candidates, candidates, infinicclSum, rank.comm);
+        execution::submit<Op>(runtime, Op::DefaultConfig(type), candidates, static_cast<int64_t>(width), tokens);
+    }
+    return tokens;
+}
+
+inline void rope(Runtime &runtime, Tensor x, const Tensor &positions, const Tensor &table,
+                 std::optional<Tensor> key = std::nullopt) {
     execution::submit<infini::ops::RotaryEmbedding>(runtime, infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
-                                                    positions, x, std::optional<Tensor>{}, table,
+                                                    positions, x, key, table,
                                                     static_cast<int64_t>(x->shape().back()), false,
                                                     static_cast<int64_t>(x->shape().back() - table->size(1)), false);
 }

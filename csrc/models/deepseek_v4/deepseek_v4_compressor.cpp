@@ -2,25 +2,14 @@
 #include "deepseek_v4_ops.hpp"
 
 namespace infinilm::models::deepseek_v4 {
-DeepseekV4Compressor::DeepseekV4Compressor(Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim, bool indexer)
+DeepseekV4Compressor::DeepseekV4Compressor(Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim,
+                                           const Tensor &projection, bool indexer)
     : ratio_(ratio), dim_(dim), eps_(config.get<double>("rms_norm_eps")), indexer_(indexer) {
-    const auto width = dim * (ratio == 4 ? 2 : 1), hidden = config.get<size_t>("hidden_size");
-    // Keep the checkpoint names as views of one replicated projection.
-    wkv_gate_ = Tensor::empty_parameter(runtime, {2 * width, hidden}, DataType::kBFloat16);
-    bind_weight("wkv.weight", weights::Weight(wkv_gate_->narrow({{0, 0, width}})));
-    bind_weight("wgate.weight", weights::Weight(wkv_gate_->narrow({{0, width, width}})));
+    const auto width = projection->size(0) / 2;
+    bind_weight("wkv.weight", weights::Weight(projection->narrow({{0, 0, width}})));
+    bind_weight("wgate.weight", weights::Weight(projection->narrow({{0, width, width}})));
     ape_ = bind_weight("ape", weights::Weight(runtime, {ratio, width}, DataType::kFloat32));
     norm_ = bind_weight("norm.weight", weights::Weight(runtime, {dim}, DataType::kBFloat16));
-}
-
-Tensor DeepseekV4Compressor::project(Runtime &runtime, const Tensor &x) const {
-    auto projected = Tensor::empty(runtime, {x->size(0), wkv_gate_->size(0)}, DataType::kFloat32);
-    auto gemm_config = infini::ops::Gemm::DefaultConfig(runtime.device().type());
-    gemm_config.set_implementation_index(16);
-    execution::submit<infini::ops::Gemm>(runtime, gemm_config, x, wkv_gate_, std::optional<Tensor>{},
-                                         std::optional<float>{1}, std::optional<float>{0},
-                                         std::optional<int>{0}, std::optional<int>{1}, projected);
-    return projected;
 }
 
 void DeepseekV4Compressor::process_weights_after_loading(Runtime &runtime, bool /*pre_transpose*/) {
@@ -88,8 +77,10 @@ DeepseekV4Compressor::PreparedOutput DeepseekV4Compressor::forward_prepared(Runt
     execution::submit<infini::ops::KvCompressInfinilm>(runtime, infini::ops::KvCompressInfinilm::DefaultConfig(runtime.device().type()),
                                                        kv, scores, ape_, starts, slots, static_cast<int64_t>(cache_stride), kv_state, score_state,
                                                        pooled, positions, write_slots, counts);
-    auto values = norm(runtime, pooled->view({batch * maximum, dim_}), indexer_ ? norm_fp32_ : norm_, eps_);
-    rope(runtime, values, positions->view({batch * maximum}), table);
-    return {indexer_ ? cast(runtime, values, DataType::kBFloat16) : values, write_slots->view({batch * maximum})};
+    using Op = infini::ops::RmsNormRotaryInfinilm;
+    auto values = Tensor::empty(runtime, {batch * maximum, dim_}, DataType::kBFloat16);
+    execution::submit<Op>(runtime, Op::DefaultConfig(runtime.device().type()), pooled->view({batch * maximum, dim_}),
+                          indexer_ ? norm_fp32_ : norm_, positions, table, static_cast<float>(eps_), values);
+    return {values, write_slots->view({batch * maximum})};
 }
 } // namespace infinilm::models::deepseek_v4

@@ -37,13 +37,13 @@ private:
         DeepseekV4Indexer::Projection indexed;
     };
     Projection project(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &positions,
-                       const runtime::Tensor &table, bool select) const;
+                       const runtime::Tensor &table, bool select, const DecodeGraphPlan *plan = nullptr) const;
     runtime::Tensor output_projection(runtime::Runtime &runtime, runtime::Tensor out,
                                       const runtime::Tensor &positions, const runtime::Tensor &table) const;
     size_t heads_, groups_, o_rank_, ratio_, window_;
     double eps_;
     infinicclComm_t communicator_;
-    runtime::Tensor q_norm_, kv_norm_, wo_a_, wo_a_scale_, sink_;
+    runtime::Tensor q_norm_, kv_norm_, wo_a_, wo_a_scale_, sink_, compressor_proj_;
     std::shared_ptr<nn::BaseLinear> wqkv_a_, wq_b_, wo_b_;
     std::shared_ptr<DeepseekV4Compressor> compressor_;
     std::shared_ptr<DeepseekV4Indexer> indexer_;

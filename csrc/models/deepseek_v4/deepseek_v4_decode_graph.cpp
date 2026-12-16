@@ -133,7 +133,6 @@ void DecodeGraphPlan::prepare(runtime::Runtime &runtime, const InfinilmModel::In
     }
 }
 void DecodeGraphPlan::publish(const std::vector<cache::DeepseekV4Cache *> &states) const {
-    const auto count = tokens->size(1);
     for (size_t l = 0; l < projections.size(); ++l) {
         for (size_t b = 0; b < states.size(); ++b) {
             for (size_t i = 0; i < 2; ++i) {
@@ -142,10 +141,8 @@ void DecodeGraphPlan::publish(const std::vector<cache::DeepseekV4Cache *> &state
                 if (!pool.checkpointed || !p.values) {
                     continue;
                 }
-                const auto width = p.values->size(1) / 2;
-                auto row = p.values->narrow({{0, b * count, count}});
                 pool.ape = p.ape;
-                pool.checkpoint_inputs.emplace_back(row->narrow({{1, 0, width}}), row->narrow({{1, width, width}}));
+                pool.checkpoint_inputs.push_back(p.rows[b]);
             }
         }
     }

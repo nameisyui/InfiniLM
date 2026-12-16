@@ -108,7 +108,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &input, global_
     if (input.speculative_round) {
         return forward_speculative(input, context);
     }
-    return forward_impl(input, context, nullptr, false);
+    return forward_impl(input, context, nullptr, OutputMode::Logits);
 }
 
 std::vector<size_t> DeepseekV4ForCausalLM::validate_static_input(const Input &input, const global_state::ForwardContext &context,
@@ -173,7 +173,8 @@ std::vector<size_t> DeepseekV4ForCausalLM::validate_static_input(const Input &in
 }
 
 InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, global_state::ForwardContext &context,
-                                                          DecodeStaging *staging, bool return_all_hidden_states) const {
+                                                          DecodeStaging *staging, OutputMode mode) const {
+    const bool return_all_hidden_states = mode == OutputMode::GreedyAllHidden;
     auto &runtime = context.require_runtime();
     auto &cache_batch = cache_state(context);
     const auto request_rows = validate_static_input(input, context, cache_batch);
@@ -215,14 +216,22 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, gl
         }
     }
     Output output;
+    // A graph that includes sampling can only serve speculative calls.
     if (found != decode_plans_.end()
+        && (mode != OutputMode::Logits || !found->second.output.output_ids)
         && std::all_of(starts.begin(), starts.end(), [](size_t position) { return position != 0; })) {
         auto &plan = found->second;
         plan.prepare(runtime, input, host, batch_states, staging);
         output = forward_decode_graph(runtime, plan, batch_states);
         output.logits = output.logits->narrow({{0, 0, batch}});
         output.hidden_states = output.hidden_states->narrow({{0, 0, batch}});
+        if (output.output_ids) {
+            output.output_ids = output.output_ids->narrow({{0, 0, batch}});
+        }
         if (!input.sample_all_positions) {
+            if (output.output_ids) {
+                output.output_ids = output.output_ids->narrow({{1, tokens - 1, 1}})->contiguous(runtime);
+            }
             output.logits = output.logits->narrow({{1, tokens - 1, 1}})->contiguous(runtime);
             if (!return_all_hidden_states) {
                 output.hidden_states = output.hidden_states->narrow({{1, tokens - 1, 1}})->contiguous(runtime);
@@ -238,6 +247,13 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, gl
         }
         output = forward_prepared(input, runtime, starts, batch_states, query_positions, return_all_hidden_states);
     }
+    if (mode == OutputMode::Logits) {
+        if (mtp_) {
+            output.logits = gather_logits(runtime, output.logits, rank_);
+        }
+    } else if (!output.output_ids) {
+        output.output_ids = greedy_tokens(runtime, output.logits, rank_);
+    }
     for (size_t i = 0; i < batch; ++i) {
         (draft ? batch_states[i]->mtp_next_position : batch_states[i]->next_position) = total[i];
     }
@@ -252,8 +268,12 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_prepared(const Input &input
     const auto ids = *input.input_ids;
     const auto batch = ids->size(0), tokens = ids->size(1);
     if (input.target_hidden_states) {
-        return mtp_->forward(runtime, ids, *input.target_hidden_states, starts, batch_states,
-                             query_positions, window_rope_, input.sample_all_positions, return_all_hidden_states, schedules, plan);
+        auto output = mtp_->forward(runtime, ids, *input.target_hidden_states, starts, batch_states,
+                                    query_positions, window_rope_, input.sample_all_positions, return_all_hidden_states, schedules, plan);
+        if (plan) {
+            output.output_ids = greedy_tokens(runtime, output.logits, rank_);
+        }
+        return output;
     }
     std::vector<Tensor> batch_positions;
     for (const auto *state : batch_states) {
@@ -287,8 +307,15 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_prepared(const Input &input
                                             x, hc_fn_, hc_scale_, hc_base_, model_config_->get<double>("rms_norm_eps"),
                                             model_config_->get<double>("hc_eps"), merged);
     auto normalized = norm(runtime, merged, norm_, model_config_->get<double>("rms_norm_eps"));
-    auto logits = project_head(runtime, normalized, head_, rank_)->view({batch, count, model_config_->get<size_t>("vocab_size")});
-    return {logits, hidden_states};
+    auto local = project(runtime, normalized, head_)->view({batch, count, head_->size(0)});
+    if (!mtp_) {
+        return {gather_logits(runtime, local, rank_), hidden_states};
+    }
+    // Keep single-token target graphs reusable for regular decoding.
+    if (plan && tokens > 1) {
+        return {local, hidden_states, greedy_tokens(runtime, local, rank_)};
+    }
+    return {local, hidden_states};
 }
 
 void DeepseekV4ForCausalLM::capture_decode_graph(const Input &input,
@@ -341,6 +368,9 @@ void DeepseekV4ForCausalLM::capture_decode_graph(const Input &input,
     plan.output = forward_prepared(input, runtime, starts, states, plan.query_positions, true, &plan);
     plan.output.logits = execution::graph::GraphTensor(runtime, plan.output.logits);
     plan.output.hidden_states = execution::graph::GraphTensor(runtime, plan.output.hidden_states);
+    if (plan.output.output_ids) {
+        plan.output.output_ids = execution::graph::GraphTensor(runtime, plan.output.output_ids);
+    }
     for (auto &layer : plan.projections) {
         for (auto &p : layer) {
             if (p.values) {
@@ -351,10 +381,20 @@ void DeepseekV4ForCausalLM::capture_decode_graph(const Input &input,
     auto graph = recording.finish(true);
     plan.output.logits = plan.output.logits->resume_from_blob_(runtime);
     plan.output.hidden_states = plan.output.hidden_states->resume_from_blob_(runtime);
+    if (plan.output.output_ids) {
+        plan.output.output_ids = plan.output.output_ids->resume_from_blob_(runtime);
+    }
     for (auto &layer : plan.projections) {
         for (auto &p : layer) {
             if (p.values) {
                 p.values = p.values->resume_from_blob_(runtime);
+                // Graph replay updates the same projection buffers in place.
+                const auto width = p.values->size(1) / 2;
+                p.rows.reserve(states.size());
+                for (size_t b = 0; b < states.size(); ++b) {
+                    auto row = p.values->narrow({{0, b * count, count}});
+                    p.rows.emplace_back(row->narrow({{1, 0, width}}), row->narrow({{1, width, width}}));
+                }
             }
         }
     }
@@ -383,9 +423,10 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_decode_graph(Runtime &runti
                     continue;
                 }
                 const auto first = reinterpret_cast<uintptr_t>(values->data());
+                const auto span = ((values->size(0) - 1) * values->stride(0) + values->size(1)) * values->element_size();
                 for (auto &[kv, scores] : pool.checkpoint_inputs) {
                     const auto address = reinterpret_cast<uintptr_t>(kv->data());
-                    if (address < first || address >= first + values->nbytes()) {
+                    if (address < first || address >= first + span) {
                         continue;
                     }
                     for (auto *tensor : {&kv, &scores}) {

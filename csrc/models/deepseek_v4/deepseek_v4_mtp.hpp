@@ -17,7 +17,6 @@ public:
                                   DecodeGraphPlan *plan = nullptr) const;
 
 private:
-    engine::distributed::RankInfo rank_;
     double norm_eps_, hc_eps_;
     runtime::Tensor embed_, head_, enorm_, hnorm_, norm_, hc_fn_, hc_scale_, hc_base_;
     std::shared_ptr<nn::BaseLinear> e_proj_, h_proj_;

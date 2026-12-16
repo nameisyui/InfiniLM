@@ -37,6 +37,7 @@ struct DecodeAttentionMetadata {
 };
 struct DecodeProjection {
     runtime::Tensor values, ape;
+    std::vector<std::pair<runtime::Tensor, runtime::Tensor>> rows;
 };
 struct DecodeGraphPlan {
     DecodeGraphPlan(runtime::Runtime &runtime, std::shared_ptr<cache::DeepseekV4CacheStorage> storage,

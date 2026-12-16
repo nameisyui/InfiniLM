@@ -61,13 +61,30 @@ DeepseekV4PackedExperts::DeepseekV4PackedExperts(Runtime &runtime, const config:
 }
 
 Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const Tensor &weights, const Tensor &ids,
-                                        const Tensor &expert_map, const Tensor &residual) const {
+                                        const Tensor &expert_map, const DeepseekV4Expert *shared) const {
     const auto type = runtime.device().type();
     const size_t block = 128, tokens = x->size(0), hidden = x->size(1), mid = w2_->size(2), routes = ids->numel();
     auto bytes = Tensor::empty(runtime, x->shape(), DataType::kUInt8);
     auto scales = Tensor::empty(runtime, {tokens, hidden / 128}, DataType::kFloat32);
     execution::submit<infini::ops::BlockQuant>(runtime, infini::ops::BlockQuant::DefaultConfig(type), x, int64_t{128}, bytes, scales);
-    if (route_indices_ && tokens <= 80 && !expert_map) {
+    const bool direct = route_indices_ && tokens <= 80 && !expert_map;
+    if (direct && tokens >= 10 && shared) {
+        using Op = infini::ops::Fp8MoeSharedInfinilm;
+        const auto &up = shared->gate_up(), &down = shared->down();
+        auto projections = Tensor::empty(runtime, {routes + tokens, hidden}, DataType::kBFloat16);
+        execution::submit<Op>(runtime, Op::DefaultConfig(type), bytes, scales, ids, weights,
+                              w13_, w13_scale_, w2_, w2_scale_,
+                              up.weight(), up.get_parameter_ref("scale").tensor(),
+                              down.weight(), down.get_parameter_ref("scale").tensor(),
+                              static_cast<float>(limit_), projections);
+        auto out = Tensor::empty(runtime, x->shape(), DataType::kBFloat16);
+        execution::submit<infini::ops::MoeUnpermute>(runtime, infini::ops::MoeUnpermute::DefaultConfig(type),
+                                                     projections->narrow({{0, 0, routes}}), route_indices_->narrow({{0, 0, routes}})->view(ids->shape()),
+                                                     std::optional<Tensor>{projections->narrow({{0, routes, tokens}})}, out);
+        return out;
+    }
+    auto residual = shared ? shared->forward(runtime, x) : Tensor{};
+    if (direct) {
         auto projection = infini::ops::Fp8MoeGemv::DefaultConfig(type);
         if (tokens >= 10) {
             projection.set_implementation_index(1);
@@ -146,13 +163,7 @@ DeepseekV4MoE::DeepseekV4MoE(Runtime &runtime, const config::ModelConfig &config
 Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
-    // Keep router accumulation and logits in FP32 with the original BF16 operands.
-    auto logits = Tensor::empty(runtime, {tokens, experts_}, DataType::kFloat32);
-    auto projection = infini::ops::Gemm::DefaultConfig(type);
-    projection.set_implementation_index(16);
-    execution::submit<infini::ops::Gemm>(runtime, projection, x, gate_, std::optional<Tensor>{},
-                                         std::optional<float>{1}, std::optional<float>{0},
-                                         std::optional<int>{0}, std::optional<int>{1}, logits);
+    auto logits = project(runtime, x, gate_);
     auto weights = Tensor::empty(runtime, {tokens, topk_}, DataType::kFloat32);
     auto selected = Tensor::empty(runtime, {tokens, topk_}, DataType::kInt32);
     execution::submit<infini::ops::TopkSoftplusSqrt>(runtime, infini::ops::TopkSoftplusSqrt::DefaultConfig(type),
@@ -161,11 +172,11 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
                                                      scale_, weights, selected);
     Tensor out;
     const auto dispatched = dispatcher_->dispatch(runtime, x, layers::moe::TopKOutput{weights, selected, logits}, workspace_);
-    auto shared = shared_->forward(runtime, x);
+    Tensor shared;
     if (!expert_tp_) {
-        shared = cast(runtime, shared, DataType::kFloat32);
+        shared = cast(runtime, shared_->forward(runtime, x), DataType::kFloat32);
     }
-    out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared : Tensor{});
+    out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared_.get() : nullptr);
     layers::moe::CombineInput combined;
     combined.hidden_states = out;
     out = dispatcher_->combine(runtime, combined, workspace_);

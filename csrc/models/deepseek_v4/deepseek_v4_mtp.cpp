@@ -8,7 +8,7 @@ DeepseekV4MTP::DeepseekV4MTP(Runtime &runtime, const config::ModelConfig &config
                              const Tensor &embed, const Tensor &head,
                              const engine::distributed::RankInfo &rank, const layers::moe::EPConfig &ep)
     : DeepseekV4DecoderLayer(runtime, config, config.get<size_t>("num_hidden_layers"), rank, ep),
-      rank_(rank), norm_eps_(config.get<double>("rms_norm_eps")), hc_eps_(config.get<double>("hc_eps")) {
+      norm_eps_(config.get<double>("rms_norm_eps")), hc_eps_(config.get<double>("hc_eps")) {
     const auto hidden = config.get<size_t>("hidden_size");
     const auto bf16 = DataType::kBFloat16;
     const auto quant = config.get_quantization_method();
@@ -69,7 +69,7 @@ InfinilmModel::Output DeepseekV4MTP::forward(Runtime &runtime, const Tensor &ids
     execution::submit<infini::ops::MhcHead>(runtime, infini::ops::MhcHead::DefaultConfig(type), x,
                                             hc_fn_, hc_scale_, hc_base_, norm_eps_, hc_eps_, merged);
     auto normalized = norm(runtime, merged, norm_, norm_eps_);
-    auto logits = project_head(runtime, normalized, head_, rank_)->view({batch, count, head_->size(0) * rank_.tp_size});
+    auto logits = project(runtime, normalized, head_)->view({batch, count, head_->size(0)});
     return {logits, hidden_states};
 }
 } // namespace infinilm::models::deepseek_v4

@@ -6,17 +6,6 @@
 #include <algorithm>
 
 namespace infinilm::models::deepseek_v4 {
-namespace {
-Tensor sample(Runtime &runtime, const InfinilmModel::Output &output) {
-    const auto &logits = output.logits;
-    auto tokens = Tensor::empty(runtime, {logits->size(0), logits->size(1)}, DataType::kInt64);
-    execution::submit<infini::ops::Argmax>(runtime, infini::ops::Argmax::DefaultConfig(runtime.device().type()),
-                                           logits->view({tokens->numel(), logits->size(2)}),
-                                           std::optional<int64_t>{1}, false, tokens->view({tokens->numel()}));
-    return tokens;
-}
-} // namespace
-
 InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &input, global_state::ForwardContext &context) const {
     auto &runtime = context.require_runtime();
     auto &cache = cache_state(context);
@@ -104,7 +93,8 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
             args.target_hidden_states = hidden;
         }
         args.sample_all_positions = all;
-        return record_execution(forward_impl(args, context, staging, all_hidden));
+        const auto mode = all_hidden ? OutputMode::GreedyAllHidden : OutputMode::Greedy;
+        return record_execution(forward_impl(args, context, staging, mode));
     };
 
     std::vector<int64_t> limits(batch * limit_width, -1);
@@ -128,8 +118,8 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
         auto args = input;
         args.speculative_round.reset();
         args.sample_all_positions = false;
-        auto target = record_execution(forward_impl(args, context, staging, true));
-        anchor = sample(runtime, target);
+        auto target = record_execution(forward_impl(args, context, staging, OutputMode::GreedyAllHidden));
+        anchor = target.output_ids;
         if (!depth) {
             auto tokens = anchor->to(runtime, {runtime::Device::Type::kCpu});
             decode_staging_.used = 0;
@@ -142,7 +132,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
         }
         copy(runtime, anchor, shifted->narrow({{1, count - 1, 1}}));
         auto draft = call(shifted, starts, target.hidden_states, false, false);
-        seed = sample(runtime, draft);
+        seed = draft.output_ids;
         draft_hidden = draft.hidden_states;
     } else {
         std::vector<Tensor> anchors, seeds, hiddens;
@@ -175,22 +165,21 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
             p += step - 1;
         }
         auto draft = call(candidates->narrow({{1, step, 1}}), positions, draft_hidden, false, false);
-        seed = sample(runtime, draft);
+        seed = draft.output_ids;
         draft_hidden = draft.hidden_states;
         copy(runtime, seed, candidates->narrow({{1, step + 1, 1}}));
     }
     auto verified = call(candidates, starts, {}, true, true);
-    auto verified_tokens = sample(runtime, verified);
+    auto verified_tokens = verified.output_ids;
     auto accepted = Tensor::empty(runtime, {batch, length + 3}, DataType::kInt64);
     execution::submit<infini::ops::SpeculativeAcceptInfinilm>(runtime, infini::ops::SpeculativeAcceptInfinilm::DefaultConfig(type),
                                                               candidates, verified_tokens, device_limits, accepted);
     cache::DeepseekV4Cache::restore(runtime, states, accepted);
     // Columns are [committed count, matched count, anchor, following tokens].
-    // Fixed-width commit is causal. Rejected suffix slots are restored below;
-    // the device count selects the last valid MTP seed and hidden state.
+    // Fixed-width commit is causal. The device count selects the last valid
+    // MTP seed and hidden state.
     auto committed = call(accepted->narrow({{1, 3, length}}), starts, verified.hidden_states, true, true);
-    auto committed_tokens = sample(runtime, committed);
-    cache::DeepseekV4Cache::restore_mtp_prefix(runtime, states, accepted);
+    auto committed_tokens = committed.output_ids;
     auto next = Tensor::empty(runtime, {batch, 1}, DataType::kInt64);
     auto next_seed = Tensor::empty(runtime, {batch, 1}, DataType::kInt64);
     auto next_hidden = Tensor::empty(runtime, {batch, 1, 4, model_config_->get<size_t>("hidden_size")}, DataType::kBFloat16);

@@ -30,15 +30,19 @@ DeepseekV4Attention::DeepseekV4Attention(Runtime &runtime, const config::ModelCo
     sink_ = bind_weight("attn_sink", weights::Weight(runtime, {config.get<size_t>("num_attention_heads")}, DataType::kFloat32,
                                                      0, rank.tp_rank, rank.tp_size));
     if (ratio_) {
-        compressor_ = bind_child("compressor", std::make_shared<DeepseekV4Compressor>(runtime, config, ratio_, 512));
-    }
-    if (ratio_ == 4) {
-        indexer_ = bind_child("indexer", std::make_shared<DeepseekV4Indexer>(runtime, config));
+        // Both compressors and the indexer head weights project the same input.
+        const size_t width = 2 * 512 * (ratio_ == 4 ? 2 : 1);
+        const size_t index_width = ratio_ == 4 ? 4 * 128 + config.get<size_t>("index_n_heads") : 0;
+        compressor_proj_ = Tensor::empty_parameter(runtime, {width + index_width, hidden}, bf16);
+        compressor_ = bind_child("compressor", std::make_shared<DeepseekV4Compressor>(runtime, config, ratio_, 512, compressor_proj_->narrow({{0, 0, width}})));
+        if (index_width) {
+            indexer_ = bind_child("indexer", std::make_shared<DeepseekV4Indexer>(runtime, config, compressor_proj_->narrow({{0, width, index_width}})));
+        }
     }
 }
 
 DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, const Tensor &x,
-                                                             const Tensor &positions, const Tensor &table, bool select) const {
+                                                             const Tensor &positions, const Tensor &table, bool select, const DecodeGraphPlan *plan) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
     auto input = x;
@@ -48,10 +52,15 @@ DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, c
     auto q = wq_b_->forward(runtime, qr)->view({tokens, heads_, 512});
     execution::submit<infini::ops::RmsNormSelf>(runtime, infini::ops::RmsNormSelf::DefaultConfig(type), q, eps_, q);
     auto raw_batch = norm(runtime, projected->narrow({{1, q_rank, 512}}), kv_norm_, eps_);
-    rope(runtime, q, positions, table);
-    rope(runtime, raw_batch, positions, table);
-    auto compressed = compressor_ ? compressor_->project(runtime, x) : Tensor{};
-    auto indexed = indexer_ ? indexer_->project(runtime, x, qr, positions, table, select) : DeepseekV4Indexer::Projection{};
+    rope(runtime, q, positions, table, raw_batch);
+    auto compressed = compressor_ ? deepseek_v4::project(runtime, x, compressor_proj_) : Tensor{};
+    DeepseekV4Indexer::Projection indexed;
+    if (indexer_) {
+        const size_t width = 4 * 512;
+        auto projection = compressed->narrow({{1, width, compressed->size(1) - width}});
+        indexed = indexer_->project(runtime, projection, qr, positions, table, select, plan);
+        compressed = compressed->narrow({{1, 0, width}});
+    }
     return {q, raw_batch, compressed, indexed};
 }
 
@@ -326,7 +335,7 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
     const auto batch = plan.tokens->size(0), count = plan.tokens->size(1);
     const auto &cache = plan.role == DecodeGraphRole::TargetVerify ? plan.storage->layers[layer] : plan.storage->mtp;
     auto &m = plan.attention.at(ratio_);
-    auto p = project(runtime, x, plan.query_positions, table, indexer_ && plan.mqa_scores);
+    auto p = project(runtime, x, plan.query_positions, table, indexer_ && plan.mqa_scores, &plan);
     auto selected = indexer_ ? indexer_->forward_prepared(runtime, p.indexed, plan, layer, table)
                              : Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
     const size_t compressed_stride = ratio_ ? cache.compressed->size(0) / plan.storage->rows * cache.compressed_page_size : 0;
@@ -337,10 +346,15 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
         execution::submit<infini::ops::MlaCacheStoreInfinilm>(runtime, infini::ops::MlaCacheStoreInfinilm::DefaultConfig(type),
                                                               added.values, added.slots, static_cast<int64_t>(cache.compressed_page_size), cache.compressed);
     }
-    execution::submit<infini::ops::SparseAttentionIndicesInfinilm>(runtime, infini::ops::SparseAttentionIndicesInfinilm::DefaultConfig(type),
-                                                                   selected, plan.starts, plan.slots, static_cast<int64_t>(window_), static_cast<int64_t>(ratio_),
-                                                                   static_cast<int64_t>(plan.storage->raw_capacity), static_cast<int64_t>(compressed_stride),
-                                                                   m.raw, m.extra, m.lengths, m.extra_lengths, m.write_slots);
+    // Layers with the same ratio share slot mappings unless the indexer
+    // selects a different set of compressed rows for each layer.
+    const bool first = schedules.try_emplace({ratio_, 0}).second;
+    if (first || selected->numel()) {
+        execution::submit<infini::ops::SparseAttentionIndicesInfinilm>(runtime, infini::ops::SparseAttentionIndicesInfinilm::DefaultConfig(type),
+                                                                       selected, plan.starts, plan.slots, static_cast<int64_t>(window_), static_cast<int64_t>(ratio_),
+                                                                       static_cast<int64_t>(plan.storage->raw_capacity), static_cast<int64_t>(compressed_stride),
+                                                                       m.raw, m.extra, m.lengths, m.extra_lengths, m.write_slots);
+    }
     execution::submit<infini::ops::MlaCacheStoreInfinilm>(runtime, infini::ops::MlaCacheStoreInfinilm::DefaultConfig(type),
                                                           p.raw, m.write_slots, int64_t{256}, cache.raw);
     std::optional<Tensor> extra_cache, extra_indices, extra_lengths;
@@ -351,7 +365,7 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
         extra_lengths = m.extra_lengths;
     }
     // Lengths and the schedule are device data and must refresh on every replay.
-    if (schedules.try_emplace({ratio_, 0}).second) {
+    if (first) {
         execution::submit<infini::ops::MlaMetadataInfinilm>(runtime, infini::ops::MlaMetadataInfinilm::DefaultConfig(type),
                                                             m.lengths, extra_lengths, static_cast<int64_t>(window_), static_cast<int64_t>(width), m.metadata, m.splits);
     }

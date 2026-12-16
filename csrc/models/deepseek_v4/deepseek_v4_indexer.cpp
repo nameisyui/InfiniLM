@@ -3,34 +3,33 @@
 #include "deepseek_v4_ops.hpp"
 
 namespace infinilm::models::deepseek_v4 {
-DeepseekV4Indexer::DeepseekV4Indexer(Runtime &runtime, const config::ModelConfig &config)
+DeepseekV4Indexer::DeepseekV4Indexer(Runtime &runtime, const config::ModelConfig &config, const Tensor &projection)
     : heads_(config.get<size_t>("index_n_heads")), topk_(config.get<size_t>("index_topk")) {
     wq_b_ = bind_child("wq_b", std::make_shared<nn::BaseLinear>(runtime, config.get<size_t>("q_lora_rank"), heads_ * 128,
                                                                 config.get_quantization_method(), false, DataType::kBFloat16));
-    weights_proj_ = bind_weight("weights_proj.weight", weights::Weight(runtime, {heads_, config.get<size_t>("hidden_size")}, DataType::kBFloat16));
+    const auto width = projection->size(0) - heads_;
+    bind_weight("weights_proj.weight", weights::Weight(projection->narrow({{0, width, heads_}})));
     float factors[] = {static_cast<float>(std::pow(128.0, -0.5)), static_cast<float>(std::pow(static_cast<double>(heads_), -0.5))};
     factors_ = Tensor::empty(runtime, {2}, DataType::kFloat32);
     factors_->copy_from(runtime, Tensor::from_blob(factors, {2}, DataType::kFloat32, {runtime::Device::Type::kCpu, 0}));
-    compressor_ = bind_child("compressor", std::make_shared<DeepseekV4Compressor>(runtime, config, 4, 128, true));
+    compressor_ = bind_child("compressor", std::make_shared<DeepseekV4Compressor>(runtime, config, 4, 128, projection->narrow({{0, 0, width}}), true));
 }
 
-DeepseekV4Indexer::Projection DeepseekV4Indexer::project(Runtime &runtime, const Tensor &x, const Tensor &qr,
-                                                         const Tensor &positions, const Tensor &table, bool select) const {
+DeepseekV4Indexer::Projection DeepseekV4Indexer::project(Runtime &runtime, const Tensor &projection, const Tensor &qr,
+                                                         const Tensor &positions, const Tensor &table, bool select, const DecodeGraphPlan *plan) const {
     Projection out;
-    out.compressed = compressor_->project(runtime, x);
+    const auto width = projection->size(1) - heads_, tokens = projection->size(0);
+    out.compressed = projection->narrow({{1, 0, width}});
     if (select) {
         auto query_input = qr;
-        auto query = cast(runtime, wq_b_->forward(runtime, query_input), DataType::kFloat32)->view({x->size(0), heads_, 128});
-        rope(runtime, query, positions, table);
-        out.query = Tensor::empty(runtime, query->shape(), DataType::kUInt8);
-        auto scales = Tensor::empty(runtime, {x->size(0), heads_, 1}, DataType::kFloat32);
-        const auto type = runtime.device().type();
-        execution::submit<infini::ops::BlockQuant>(runtime, infini::ops::BlockQuant::DefaultConfig(type),
-                                                   query, int64_t{128}, out.query, scales);
-        out.weights = cast(runtime, deepseek_v4::project(runtime, x, weights_proj_), DataType::kFloat32);
-        execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(type), out.weights, scales->view({x->size(0), heads_}), out.weights);
-        execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(type), out.weights, factors_->narrow({{0, 0, 1}}), out.weights);
-        execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(type), out.weights, factors_->narrow({{0, 1, 1}}), out.weights);
+        auto query = wq_b_->forward(runtime, query_input)->view({tokens, heads_, 128});
+        const auto rows = plan ? plan->mqa_scores->size(0) : tokens;
+        const int64_t batch = plan ? plan->tokens->size(0) : 1;
+        out.query = Tensor::empty(runtime, {rows, heads_, 128}, DataType::kUInt8);
+        out.weights = Tensor::empty(runtime, {rows, heads_}, DataType::kFloat32);
+        using Op = infini::ops::Fp8MqaQueryInfinilm;
+        execution::submit<Op>(runtime, Op::DefaultConfig(runtime.device().type()), query, positions, table,
+                              projection->narrow({{1, width, heads_}}), factors_, batch, out.query, out.weights);
     }
     return out;
 }
@@ -114,18 +113,12 @@ Tensor DeepseekV4Indexer::forward_prepared(Runtime &runtime, const Projection &p
         return Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
     }
     const auto padded = (count + 1) / 2 * 2;
-    auto query = Tensor::empty(runtime, {batch, padded, heads_, 128}, DataType::kUInt8);
-    auto weights = Tensor::empty(runtime, {batch, padded, heads_}, DataType::kFloat32);
-    fill(runtime, query, 0);
-    fill(runtime, weights, 0);
-    copy(runtime, p.query->view({batch, count, heads_, 128}), query->narrow({{1, 0, count}}));
-    copy(runtime, p.weights->view({batch, count, heads_}), weights->narrow({{1, 0, count}}));
     execution::submit<infini::ops::Fp8MqaLogits>(runtime, infini::ops::Fp8MqaLogits::DefaultConfig(type),
-                                                 query->view({batch * padded, heads_, 128}), cache.index_keys, cache.index_scales,
-                                                 weights->view({batch * padded, heads_}), plan.mqa_starts, plan.mqa_ends, false, int64_t{0}, plan.mqa_scores);
+                                                 p.query, cache.index_keys, cache.index_scales,
+                                                 p.weights, plan.mqa_starts, plan.mqa_ends, false, int64_t{0}, plan.mqa_scores);
     auto selected = Tensor::empty(runtime, {batch * padded, topk_}, DataType::kInt32);
     execution::submit<infini::ops::SparseIndexerTopk>(runtime, infini::ops::SparseIndexerTopk::DefaultConfig(type),
                                                       plan.mqa_scores, plan.mqa_starts, plan.mqa_ends, static_cast<int64_t>(topk_), selected);
-    return selected->view({batch, padded, topk_})->narrow({{1, 0, count}})->contiguous(runtime);
+    return selected->view({batch, padded, topk_})->narrow({{1, 0, count}});
 }
 } // namespace infinilm::models::deepseek_v4

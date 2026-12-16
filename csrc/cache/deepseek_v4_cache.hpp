@@ -9,6 +9,7 @@
 namespace infinilm::cache {
 struct DeepseekV4CompressState {
     runtime::Tensor kv, score, ape;
+    runtime::Tensor saved_kv, saved_score;
     bool checkpointed{false};
     std::vector<std::pair<runtime::Tensor, runtime::Tensor>> checkpoint_inputs;
 };
@@ -42,8 +43,6 @@ struct DeepseekV4Cache {
     static void save(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states, size_t verify_tokens);
     static void restore(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
                         const runtime::Tensor &accepted);
-    static void restore_mtp_prefix(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
-                                   const runtime::Tensor &accepted);
     std::shared_ptr<DeepseekV4CacheStorage> storage;
     size_t slot, capacity, next_position{0}, mtp_next_position{0};
     runtime::Tensor positions;
@@ -53,8 +52,8 @@ struct DeepseekV4Cache {
 
 private:
     void prepare_save(runtime::Runtime &runtime);
-    std::vector<std::pair<runtime::Tensor, runtime::Tensor>> saved_;
-    runtime::Tensor pool_state_, saved_mtp_;
+    std::vector<std::pair<runtime::Tensor, runtime::Tensor>> pool_snapshots_;
+    runtime::Tensor pool_state_;
     size_t saved_position_{0}, saved_mtp_position_{0};
 };
 
